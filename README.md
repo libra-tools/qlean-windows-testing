@@ -53,7 +53,10 @@ sudo firewall-cmd --permanent --zone=trusted --add-interface=qlbr0 && sudo firew
 ## Windows image
 
 qlean does not build Windows images. You need a qcow2 that satisfies the
-[Windows image contract](https://github.com/buck2hub/qlean#windows-guest-prerequisites):
+[Windows image contract](https://github.com/buck2hub/qlean#windows-guest-prerequisites);
+[`docs/image-build.md`](docs/image-build.md) walks through building one from the
+evaluation ISO (unattended install, virtio drivers, OpenSSH, toolchain, first-boot task,
+sysprep). The requirements:
 
 - virtio drivers (`viostor`/`vioscsi`, `NetKVM`, `vioserial`), OpenSSH Server enabled, default shell = PowerShell;
 - local account `qlean` (non-blank password, `PasswordAuthentication no`);
