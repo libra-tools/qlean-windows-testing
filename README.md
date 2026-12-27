@@ -142,7 +142,8 @@ The scripts are embedded with `include_str!`, so the binary is self-contained; e
 | symptom | cause | fix |
 |---|---|---|
 | `no DHCP lease for MAC ... within Ns (leases seen: [])` | host firewall drops DHCP on `qlbr0` (ufw/firewalld default deny) | `sudo ufw allow in on qlbr0` |
-| guest answers ping on a fixed address (e.g. `192.168.221.100`) but the lease table stays empty, then `answered SSH with a host key that is not the one Qlean deployed` | the image's NIC is configured with a static IP instead of DHCP; qlean only dials addresses from the libvirt lease table | in the image run `netsh interface ipv4 set address name="<adapter>" source=dhcp` and `... set dnsservers ... source=dhcp` before `sysprep /generalize` |
+| guest answers ping on a fixed address (e.g. `192.168.221.100`) but the lease table stays empty, then `answered SSH with a host key that is not the one Qlean deployed` | the image's first-boot task (`C:\ProgramData\qlean\firstboot.ps1`) assigns a static IP to the VirtIO adapter; qlean only dials addresses from the libvirt lease table | make the task leave the adapter on DHCP: `netsh interface ipv4 set address name="<adapter>" source=dhcp` / `... set dnsservers ... source=dhcp`, and only when `Get-NetIPInterface ... .Dhcp` is not already `Enabled` |
+| guest gets a lease (`DHCPACK` in `journalctl`), then drops to `169.254.x.x` and never retries DHCP, even after reboot | the first-boot task removed the live DHCP address (`Remove-NetIPAddress`) and re-enabled the client in the same step; Windows then stays in APIPA | same fix as above: never remove a DHCP-assigned address; switch with `netsh ... source=dhcp` only when DHCP is off |
 
 ## Licensing note
 
