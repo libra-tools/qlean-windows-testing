@@ -1,0 +1,15 @@
+[package]
+name = "qlean-windows-testing"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Boot a generalized Windows image with qlean (QEMU/KVM), run guest scripts or a full cargo nextest suite inside it, and pull the artifacts back to the host"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+qlean = "0.5.0"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+strip = "symbols"
