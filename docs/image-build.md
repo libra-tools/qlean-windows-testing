@@ -1,386 +1,198 @@
 # Building a Windows test image for qlean
 
-How to build the generalized Windows qcow2 that `qlean-windows-testing` boots. The
-result satisfies qlean's
-[Windows image contract](https://github.com/buck2hub/qlean#windows-guest-prerequisites):
-qlean does not build or specialize images itself, it only creates a per-VM overlay,
-a TPM, a seed medium and a NAT network entry on every `init`.
-
-You need a Linux x86_64 host with KVM and the packages from `host-setup.sh`
-(QEMU, OVMF, `swtpm`, `xorriso`, `libvirt`). Building takes roughly one hour,
-most of it unattended.
+Everything below was executed end to end on 2026-12-27 (Windows 11 Enterprise Evaluation
+26H2, build 26300.9457, virtio-win 0.1.302, Arch Linux host) and the resulting image
+passes `qlean-windows-testing smoke --require-toolchain`. The scripts it references live
+in [`image/`](../image/); they are the exact files that produced that image, not examples.
 
 ```
-ISO  ──► unattended install ──► drivers, OpenSSH, toolchain ──► first-boot task ──► sysprep ──► windows11-eval.qcow2
-          (autounattend.xml)         (setup.ps1)                 (firstboot.ps1)     (/generalize)     + sha256
+Windows ISO + virtio-win ISO
+   └─ image/prepare.sh  →  build/media.iso  (scripts, drivers, throwaway build key)
+   └─ build/install.sh  →  WinPE: drvload, diskpart, DISM apply + drivers, bcdboot
+   └─ OOBE auto-logon   →  setup.ps1 (OpenSSH, firewall, VS Build Tools, Rust, Git, nextest)
+   └─ sysprep.ps1       →  cleanup + sysprep /generalize /oobe /shutdown
+   └─ sha256sum         →  ~/images/windows11-eval.qcow2  →  smoke verification
 ```
 
-## 1. Download media
+## 1. Prerequisites
 
-| File | Source | Purpose |
+Linux x86_64 host with KVM and the packages from `host-setup.sh` (QEMU, OVMF, swtpm,
+xorriso, libvirt), plus about 80 GiB of free disk and a working internet connection for
+the downloads. Run `sudo ./host-setup.sh --fix` once; allow traffic on `qlbr0` in your
+firewall as described in the README.
+
+## 2. Media
+
+| File | Source | Size |
 |---|---|---|
-| Windows 11 Enterprise Evaluation ISO | Microsoft Evaluation Center (90-day evaluation) | guest OS |
-| `virtio-win.iso` | https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/ | viostor/vioscsi, NetKVM, vioserial, qxl-wddm drivers |
+| `26300.9457.260913-1737.26h2_ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso` | `https://software-static.download.prss.microsoft.com/dbazure/26300.9457.260913-1737.26h2_ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso` | 8.2 GB |
+| `virtio-win.iso` | `https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso` | 877 MB |
 
-Windows 11 requires UEFI + Secure Boot, TPM 2.0, 4 GiB RAM and a 64 GiB disk; give the
-build VM 8 GiB RAM, 8 vCPU and a 64 GiB qcow2 so the final image has free space for a
-cargo target directory.
+The evaluation needs **no product key** (Microsoft: "A product key is not required for
+this software"). The `UserData` section of the answer file therefore has no `<Key>`.
+Evaluation media may not be redistributed: keep the image on the build host or in
+private storage, never in this repository (`.gitignore` excludes `*.qcow2`).
 
-> Evaluation media may not be redistributed. Keep the image on the build host or in
-> private storage; this repository never ships one (`.gitignore` excludes `*.qcow2`).
-
-## 2. Unattended install (`autounattend.xml`)
-
-Create a flat directory with the answer file; QEMU exposes it to Windows Setup as a
-floppy or CD-ROM, which Setup picks up automatically.
-
-`build/autounattend.xml`:
-
-```xml
-<?xml version="1.0" encoding="utf-8"?>
-<unattend xmlns="urn:schemas-microsoft-com:unattend">
-  <settings pass="windowsPE">
-    <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage>
-      <InputLocale>0409:00000409</InputLocale>
-      <SystemLocale>en-US</SystemLocale>
-      <UILanguage>en-US</UILanguage>
-      <UserLocale>en-US</UserLocale>
-    </component>
-    <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <DiskConfiguration>
-        <Disk wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-          <DiskID>0</DiskID>
-          <WillWipeDisk>true</WillWipeDisk>
-          <CreatePartitions>
-            <CreatePartition wcm:action="add"><Order>1</Order><Type>EFI</Type><Size>300</Size></CreatePartition>
-            <CreatePartition wcm:action="add"><Order>2</Order><Type>Primary</Type><Size>500</Size></CreatePartition>
-            <CreatePartition wcm:action="add"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>
-          </CreatePartitions>
-          <ModifyPartitions>
-            <ModifyPartition wcm:action="add"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>
-            <ModifyPartition wcm:action="add"><Order>2</Order><PartitionID>2</PartitionID><Format>NTFS</Format><Label>Recovery</Label><TypeID>de94bba4-06d1-4d40-a16a-bfd50179d6ac</TypeID></ModifyPartition>
-            <ModifyPartition wcm:action="add"><Order>3</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>Windows</Label><Letter>C</Letter></ModifyPartition>
-          </ModifyPartitions>
-        </Disk>
-      </DiskConfiguration>
-      <ImageInstall>
-        <OSImage>
-          <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>
-          <InstallToAvailablePartition>false</InstallToAvailablePartition>
-        </OSImage>
-      </ImageInstall>
-      <UserData>
-        <!-- The generic evaluation key shown on the Evaluation Center download page. -->
-        <Key>EVALUATION-KEY-FROM-DOWNLOAD-PAGE</Key>
-        <AcceptEula>true</AcceptEula>
-        <FullName>qlean</FullName>
-        <Organization>qlean</Organization>
-      </UserData>
-      <DriverPaths>
-        <PathAndCredentials wcm:action="add" key="1" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-          <!-- virtio-win CD-ROM drive letter inside WinPE; adjust if Setup assigns another. -->
-          <Path>E:\viostor\w11\amd64</Path>
-        </PathAndCredentials>
-      </DriverPaths>
-    </component>
-  </settings>
-
-  <settings pass="specialize">
-    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <ComputerName>QLEANWIN</ComputerName>
-      <TimeZone>UTC</TimeZone>
-    </component>
-  </settings>
-
-  <settings pass="oobeSystem">
-    <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <InputLocale>0409:00000409</InputLocale><SystemLocale>en-US</SystemLocale>
-      <UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>
-    </component>
-    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
-      <OOBE>
-        <HideEULAPage>true</HideEULAPage>
-        <HideLocalAccountScreen>true</HideLocalAccountScreen>
-        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
-        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
-        <ProtectYourPC>3</ProtectYourPC>
-        <SkipMachineOOBE>true</SkipMachineOOBE>
-        <SkipUserOOBE>true</SkipUserOOBE>
-      </OOBE>
-      <UserAccounts>
-        <LocalAccounts>
-          <!-- qlean never uses the password, but it must not be blank: Windows refuses
-               network logon for blank-password accounts, which breaks public-key SSH. -->
-          <LocalAccount wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-            <Name>qlean</Name><Group>Administrators</Group><DisplayName>qlean</DisplayName>
-            <Password><Value>PASSWORD-PLACEHOLDER</Value><PlainText>true</PlainText></Password>
-          </LocalAccount>
-        </LocalAccounts>
-      </UserAccounts>
-      <AutoLogon>
-        <Enabled>true</Enabled><LogonCount>1</LogonCount><Username>qlean</Username>
-        <Password><Value>PASSWORD-PLACEHOLDER</Value><PlainText>true</PlainText></Password>
-      </AutoLogon>
-      <FirstLogonCommands>
-        <SynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-          <Order>1</Order>
-          <!-- setup.ps1 is shipped next to this answer file on the same CD-ROM. -->
-          <CommandLine>powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File D:\setup.ps1' -Wait"</CommandLine>
-        </SynchronousCommand>
-      </FirstLogonCommands>
-    </component>
-  </settings>
-</unattend>
-```
-
-Replace both placeholders before use. `D:` is assumed to be the media CD-ROM; check the
-letter in WinPE (`Get-Volume`) if Setup does not find `setup.ps1`.
-
-Build the media ISO (label matters: Setup scans every removable drive for `autounattend.xml`):
+## 3. Build the media ISO
 
 ```bash
-mkdir -p build/media && cp build/autounattend.xml build/setup.ps1 build/firstboot.ps1 build/media/
-xorriso -as mkisofs -V QLEANBUILD -J -R -o build/media.iso build/media
+mkdir ~/qlean-image && cd ~/qlean-image
+/path/to/repo/image/prepare.sh /path/to/win11-eval.iso /path/to/virtio-win.iso
 ```
 
-## 3. First-logon provisioning (`setup.ps1`)
+`prepare.sh` assembles `build/media.iso` (label `QLEANBUILD`) containing:
 
-Runs once as the auto-logged-on `qlean` administrator. It installs the virtio drivers
-for the devices qlean attaches (virtio-blk disk, virtio-net NIC), OpenSSH Server, the
-toolchain the test run needs, and registers the first-boot task.
+* `autounattend.xml` / `unattend.xml` — the answer file, with a generated `qlean`
+  administrator password substituted for `__PASSWORD__` (`build/password.txt`, mode 600).
+  The password is never used afterwards, but it must not be blank: Windows refuses
+  network logon for blank-password accounts, which would break public-key SSH.
+* `partition.txt` — the diskpart layout (EFI, Recovery, MSR, Windows).
+* `setup.ps1`, `firstboot.ps1`, `sysprep.ps1` — provisioning and generalization.
+* `build_authorized_keys` — a throwaway key pair generated by `prepare.sh`
+  (`build/build_key`), authorized by `setup.ps1` and removed again by `sysprep.ps1`.
+  Do not substitute a real key you use elsewhere.
+* `virtio/viostor/w11/amd64` and `virtio/NetKVM/w11/amd64`, extracted from the signed
+  virtio-win ISO (with `xorriso -osirrox on -extract`; the extracted files come out
+  read-only, so `prepare.sh` makes them writable before pruning older-OS variants).
 
-```powershell
-$ErrorActionPreference = 'Stop'
-$log = 'C:\build.log'
-Start-Transcript -Path $log -Append
-
-# --- virtio drivers for the running devices (media CD-ROM is D:, virtio ISO is E:) ---
-$viostor = 'E:\viostor\w11\amd64'
-if (Test-Path $viostor) { pnputil /add-driver "$viostor\*.inf" /install | Out-Null }
-$netkvm  = 'E:\NetKVM\w11\amd64'
-if (Test-Path $netkvm)  { pnputil /add-driver "$netkvm\*.inf" /install | Out-Null }
-Get-NetAdapter | Where-Object InterfaceDescription -like '*VirtIO*' | ForEach-Object {
-    # qlean only dials addresses from the libvirt DHCP lease table: the adapter must stay on DHCP.
-    netsh interface ipv4 set address name="$($_.Name)" source=dhcp | Out-Null
-    netsh interface ipv4 set dnsservers name="$($_.Name)" source=dhcp | Out-Null
-}
-
-# --- OpenSSH Server (inbox capability; config lives in C:\ProgramData\ssh) ---
-Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null
-New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
-New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -PropertyType String -Force | Out-Null
-Set-Service sshd -StartupType Automatic
-# PasswordAuthentication must stay off: qlean authenticates with public keys only.
-$sshd = 'C:\ProgramData\ssh\sshd_config'
-(Get-Content $sshd) -replace '^#?PasswordAuthentication .*', 'PasswordAuthentication no' | Set-Content $sshd -Encoding ASCII
-
-# --- toolchain for `run` (winget ships with Windows 11) ---
-winget install --silent --accept-package-agreements --accept-source-agreements Microsoft.VisualStudio.2022.BuildTools --override '--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
-winget install --silent --accept-package-agreements --accept-source-agreements Rustlang.Rustup
-winget install --silent --accept-package-agreements --accept-source-agreements Git.Git
-$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
-cargo install --locked cargo-nextest --version 0.9.143
-
-# --- first-boot task that consumes qlean's seed medium on every boot ---
-New-Item -ItemType Directory -Force -Path 'C:\ProgramData\qlean' | Out-Null
-Copy-Item D:\firstboot.ps1 'C:\ProgramData\qlean\firstboot.ps1' -Force
-$action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\qlean\firstboot.ps1'
-$trigger = New-ScheduledTaskTrigger -AtStartup
-$trigger.Delay = 'PT5S'
-Register-ScheduledTask -TaskName QleanFirstBoot -Action $action -Trigger $trigger -RunLevel Highest -User SYSTEM -Force | Out-Null
-
-Stop-Transcript
-```
-
-Notes on the pieces that bit the first image:
-
-* **The NIC stays on DHCP.** Do not assign a static address anywhere. qlean creates a
-  libvirt NAT network (`192.168.221.0/24`) and only ever dials addresses from its DHCP
-  lease table; a guest with a static `192.168.221.100` is reachable by ping but never
-  by qlean.
-* **Never remove a live DHCP address to "switch" to DHCP.** `Remove-NetIPAddress`
-  followed by `Set-NetIPInterface -Dhcp Enabled` leaves Windows in APIPA
-  (`169.254.x.x`) with no further DHCP attempts, even after a reboot. Use
-  `netsh ... source=dhcp`, and only when DHCP is not already on.
-* **The `qlean` password must be non-blank** (blank passwords are refused for network
-  logon) and `PasswordAuthentication` must be `no`.
-
-## 4. The first-boot task (`firstboot.ps1`)
-
-qlean attaches a seed ISO labelled `QLEANSEED` on every first boot. The task installs
-the public key and host key it carries, rewrites `sshd_config`, restarts `sshd`, and
-writes the marker file that tells qlean deployment is complete. It must be safe to run
-on every boot (it exits immediately once the marker exists).
-
-```powershell
-$ErrorActionPreference = 'Stop'
-$log = 'C:\ProgramData\qlean\firstboot.log'
-function Log($m) { Add-Content -Path $log -Value "$(Get-Date -Format o) $m" }
-try {
-    $markerDefault = 'C:\ProgramData\qlean\deployed'
-    if (Test-Path $markerDefault) { exit 0 }
-    Log 'firstboot starting'
-
-    # Keep the VirtIO adapter on DHCP (see setup.ps1); only act when it is not.
-    $adapter = Get-NetAdapter | Where-Object { $_.InterfaceDescription -like '*VirtIO*' } | Select-Object -First 1
-    if ($adapter) {
-        $ipv4 = Get-NetIPInterface -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-        if ($ipv4 -and $ipv4.Dhcp -ne 'Enabled') {
-            netsh interface ipv4 set address name="$($adapter.Name)" source=dhcp | Out-Null
-            netsh interface ipv4 set dnsservers name="$($adapter.Name)" source=dhcp | Out-Null
-            Log "DHCP enabled on $($adapter.Name)"
-        } else {
-            Log "DHCP already enabled on $($adapter.Name)"
-        }
-    } else {
-        Log 'no VirtIO adapter found; DHCP configuration skipped'
-    }
-
-    $seed = $null
-    for ($i = 0; $i -lt 90; $i++) {
-        $vol = Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -eq 5 -and $_.VolumeName -eq 'QLEANSEED' } | Select-Object -First 1
-        if ($vol) { $seed = $vol.DeviceID; break }
-        Start-Sleep -Seconds 2
-    }
-    if (-not $seed) { Log 'QLEANSEED volume not found'; exit 1 }
-    Log "QLEANSEED at $seed"
-
-    # deploy.json is the machine-readable half of the contract; do not hard-code it.
-    $contractPath = Join-Path $seed 'qlean\deploy.json'
-    $username = 'qlean'
-    $marker = $markerDefault
-    if (Test-Path $contractPath) {
-        try {
-            $contract = Get-Content $contractPath -Raw | ConvertFrom-Json
-            if ($contract.username) { $username = $contract.username }
-            if ($contract.marker)   { $marker = $contract.marker }
-            Log "contract username=$username marker=$marker version=$($contract.version)"
-        } catch { Log "deploy.json parse failed: $_" }
-    }
-
-    $sshData = 'C:\ProgramData\ssh'
-    New-Item -ItemType Directory -Force -Path $sshData | Out-Null
-    $adminKeys = Join-Path $sshData 'administrators_authorized_keys'
-    Copy-Item (Join-Path $seed 'qlean\authorized_keys') $adminKeys -Force
-    & icacls.exe $adminKeys /inheritance:r /remove:g qlean /grant:r 'Administrators:F' 'SYSTEM:F' | Out-Null
-    & icacls.exe $adminKeys /setowner 'Administrators' | Out-Null
-
-    $hostKey = Join-Path $sshData 'ssh_host_ed25519_key'
-    Copy-Item (Join-Path $seed 'qlean\ssh_host_ed25519_key') $hostKey -Force
-    & icacls.exe $hostKey /inheritance:r /remove:g qlean /grant:r 'Administrators:F' 'SYSTEM:F' | Out-Null
-    & icacls.exe $hostKey /setowner 'Administrators' | Out-Null
-    $keygen = 'C:\Windows\System32\OpenSSH\ssh-keygen.exe'
-    if (Test-Path $keygen) { & $keygen -y -f $hostKey | Set-Content -Path "$hostKey.pub" -Encoding ASCII }
-
-    $sshdConfig = @"
-Port 22
-ListenAddress 0.0.0.0
-HostKey C:\ProgramData\ssh\ssh_host_ed25519_key
-PubkeyAuthentication yes
-PasswordAuthentication no
-AuthorizedKeysFile .ssh/authorized_keys
-Subsystem sftp C:\Windows\System32\OpenSSH\sftp-server.exe
-Match Group administrators
-  AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
-"@
-    Set-Content -Path (Join-Path $sshData 'sshd_config') -Value $sshdConfig -Encoding ASCII
-    New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
-    New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -PropertyType String -Force | Out-Null
-    Set-Service -Name sshd -StartupType Automatic
-    Restart-Service sshd -Force
-    if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
-    }
-    Log "sshd status: $((Get-Service sshd).Status)"
-
-    $markerDir = Split-Path -Parent $marker
-    New-Item -ItemType Directory -Force -Path $markerDir | Out-Null
-    Set-Content -Path $marker -Value "deployed $(Get-Date -Format o)" -Encoding ASCII
-    Log "marker written: $marker"
-} catch {
-    Log "ERROR: $_"
-    Log $_.ScriptStackTrace
-    exit 1
-}
-```
-
-## 5. Run the installer VM
+## 4. Install Windows (fully scripted, no GUI Setup)
 
 ```bash
-qemu-img create -f qcow2 build/windows11.qcow2 64G
-cp /usr/share/edk2/x64/OVMF_VARS.4m.fd build/vars.fd
-swtpm socket --tpm2 --tpmstate dir=build/tpm --ctrl type=unixio,path=build/swtpm.sock &
-qemu-system-x86_64 -machine q35,hpet=off -accel kvm -cpu host -m 8192 -smp 8 \
-  -drive if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd \
-  -drive if=pflash,format=raw,unit=1,file=build/vars.fd \
-  -chardev socket,id=chrtpm,path=build/swtpm.sock -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0 \
-  -drive file=build/windows11.qcow2,if=virtio,cache=writeback \
-  -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
-  -cdrom "$WIN11_ISO" -cdrom build/media.iso -cdrom virtio-win.iso \
-  -display gtk -vga virtio
+nohup build/install.sh > build/qemu.out 2>&1 &
+python3 build/sendkey.py ret 1 30
 ```
 
-Use the same device model qlean will use (q35, OVMF, TPM, virtio-blk, virtio-net) so the
-drivers installed during the build cover the devices the image is booted with. The
-install, `setup.ps1` and the toolchain downloads run unattended; when the desktop is
-idle and `C:\build.log` ends with `Stop-Transcript`, provisioning is done.
+The installer VM uses the same device model qlean will use (q35, OVMF secboot, TPM 2.0,
+virtio-blk), the Windows ISO on the q35 IDE controller, `build/media.iso` on an AHCI
+controller, QEMU user-mode networking (`winget`/Store access for the toolchain, SSH
+forwarded to `127.0.0.1:2222`), and `-display none -vnc 127.0.0.1:9`.
 
-## 6. Generalize and shut down
+`python3 build/sendkey.py ret 1 30` sends one Enter per second for the first 30 s. This
+is only needed for the firmware's "Press any key to boot from CD or DVD" prompt; press
+keys **only in that window**. Pressing keys later can break unattended setup.
 
-Inside the VM, from an elevated PowerShell:
+The `windowsPE` pass of the answer file then runs unattended:
 
-```powershell
-# Leave no deployment state behind: qlean installs per-VM keys on first boot.
-Remove-Item C:\ProgramData\qlean\deployed -Force -ErrorAction SilentlyContinue
-Remove-Item C:\ProgramData\ssh\administrators_authorized_keys -Force -ErrorAction SilentlyContinue
-Remove-Item C:\build.log -Force -ErrorAction SilentlyContinue
-# Reset the NIC to DHCP one last time (anything that touched it is persisted in the registry).
-Get-NetAdapter | Where-Object InterfaceDescription -like '*VirtIO*' | ForEach-Object {
-  netsh interface ipv4 set address name="$($_.Name)" source=dhcp | Out-Null
-  netsh interface ipv4 set dnsservers name="$($_.Name)" source=dhcp | Out-Null
-}
-C:\Windows\System32\Sysprep\sysprep.exe /generalize /oobe /shutdown
-```
+| step | command | why |
+|---|---|---|
+| 1 | `drvload D:\virtio\viostor\w11\amd64\viostor.inf` | the virtio disk is invisible in WinPE until the driver is loaded. `DriverPaths` was ignored by Setup on this media layout, so the driver is loaded explicitly. |
+| 2 | `diskpart /s D:\partition.txt` | EFI (S:), Recovery (R:), MSR, Windows (C:) |
+| 3 | `dism /Apply-Image /ImageFile:E:\sources\install.wim /Index:1 /ApplyDir:C:\` | 7.3 GB, takes a few minutes |
+| 4–5 | `dism /Image:C:\ /Add-Driver /Driver:…viostor.inf` and `…netkvm.inf` | the applied WIM has no virtio drivers; without these it cannot boot from virtio-blk (`INACCESSIBLE_BOOT_DEVICE`) |
+| 6 | `bcdboot C:\Windows /s S: /f UEFI` | UEFI boot files |
+| 7 | copy `D:\unattend.xml` to `C:\Windows\Panther\Unattend\unattend.xml` | the specialize/OOBE half of the answer file is used on the next boot |
+| 8 | `wpeutil reboot` | boots into Windows specialize → OOBE |
 
-Do not boot the image directly afterwards: Windows re-specializes on the next boot and
-qlean expects to do that itself through `init`. Copy the shut-down disk aside and
-record its digest:
+Notes that came out of the failed attempts:
+
+* On q35 only one IDE CD-ROM slot exists; additional discs go on a separate AHCI
+  controller. OVMF timed out trying to *boot* from an AHCI disc, which is why the
+  Windows ISO stays on the IDE controller and the media ISO only carries data.
+* WinPE assigns `D:` to `QLEANBUILD` and `E:` to the Windows ISO (X: is the boot volume).
+  `setup.ps1` still finds its media by volume label first, with a drive-letter fallback,
+  because Windows can report an empty volume name right after a disc change.
+* The GUI Setup stopped on "Select location to install Windows 11" and then rejected
+  every partition, and rejected the machine for missing Secure Boot when OVMF secboot
+  has no enrolled PK. The scripted DISM path avoids both; no `LabConfig` bypass keys
+  are needed because no GUI compatibility check runs.
+
+The `specialize` pass also sets `HKLM\SOFTWARE\Policies\Microsoft\WindowsStore\AutoDownload=2`
+to keep Store auto-updates quiet during the build (see step 6).
+
+## 5. Provisioning: `setup.ps1`
+
+OOBE auto-logs-on `qlean` once (`AutoLogon` with `LogonCount=1`) and runs `setup.ps1`
+from the media through the `FirstLogonCommands` shim
+(`cmd /c for %d in (D E F G H I) do @if exist %d:\setup.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File %d:\setup.ps1`).
+Watch progress with:
 
 ```bash
-sha256sum build/windows11.qcow2 | tee build/windows11.qcow2.sha256
+ssh -i build/build_key -p 2222 qlean@127.0.0.1 'Get-Content C:\build.log -Tail 5'
 ```
 
-Keep the image **outside** `~/.local/share/qlean/images/`: qlean copies it into that
-cache under its digest name and refuses a source that already lives there.
+What it does, in order:
 
-## 7. Verify
+1. Installs viostor and NetKVM with `pnputil /add-driver /install`, and leaves the VirtIO
+   adapter on **DHCP** (qlean only dials addresses from the libvirt DHCP lease table).
+2. Installs the inbox `OpenSSH.Server` capability, sets `DefaultShell` to PowerShell and
+   writes `C:\ProgramData\ssh\sshd_config` itself: on current builds the capability does
+   not create a default file, so reading it first fails. Public key authentication only.
+3. Authorizes the throwaway build key and starts `sshd`, and forces the
+   `OpenSSH-Server-In-TCP` firewall rule to **all profiles**: the capability's rule is
+   Private-profile only, and both the build (slirp) and qlean (NAT) networks are
+   "Unidentified"/Public, which would otherwise silently block port 22.
+4. Installs the toolchain **from vendor installers, not winget**:
+   * `vs_BuildTools.exe --quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended`
+   * `rustup-init.exe -y --default-toolchain stable --profile minimal`
+   * Git for Windows `/VERYSILENT /NORESTART /NOCANCEL /SP-`
+   * the pinned prebuilt `cargo-nextest` 0.9.143 zip, added to the machine PATH.
+
+   Running `winget` as the first user makes the Store install App Installer and the
+   per-user `Microsoft.Winget.Source` package, and sysprep then refuses to generalize
+   ("was installed for a user, but not provisioned for all users"). App Installer is a
+   system component and cannot be uninstalled per user, and provisioning a different
+   version drags in framework dependencies — do not go down that path.
+5. Registers the `QleanFirstBoot` task (`BootTrigger`, 5 s delay, `HighestAvailable`,
+   SYSTEM) that runs `C:\ProgramData\qlean\firstboot.ps1` and installs qlean's per-VM
+   keys from the `QLEANSEED` medium on every first boot.
+6. Writes `C:\build.done`.
+
+## 6. Generalize: `sysprep.ps1`
 
 ```bash
+ssh -i build/build_key -p 2222 qlean@127.0.0.1 'powershell -NoProfile -ExecutionPolicy Bypass -File D:\sysprep.ps1'
+```
+
+SSH sessions for an administrator are elevated, so no UAC prompt is involved. The script
+removes the build key, `C:\ProgramData\qlean\deployed` and the build logs, removes the
+auto-logon password, resets the NIC to DHCP, disables hibernation and screen/standby
+timeouts, then runs `sysprep /generalize /oobe /shutdown`. Remove the build key *last* or
+inside the same command, because deleting it first locks you out of every later SSH
+command. The VM shuts down by itself.
+
+## 7. Digest and verification
+
+```bash
+mkdir -p ~/images
+cp build/windows11.qcow2 ~/images/windows11-eval.qcow2
+sha256sum ~/images/windows11-eval.qcow2 | tee ~/images/windows11-eval-built.qcow2.sha256
+
 qlean-windows-testing smoke \
   --image ~/images/windows11-eval.qcow2 \
-  --digest sha256:<hex from the .sha256 file> \
+  --digest sha256:<hex> \
   --out runs/smoke-$(date +%Y%m%d-%H%M) \
   --require-toolchain
 ```
 
-Expected on a healthy image: `booted and deployed in 20-60s`, `smoke-summary.txt` lists
-`cargo`, `rustc`, `cargo-nextest`, `git`, `msvc` with versions, and `manifest.json`
-says `"status": "ok"`. If it fails, the table in the README ("Troubleshooting") maps
-the usual errors (host firewall, static IP, APIPA) to their fixes.
+Keep the image **outside** `~/.local/share/qlean/images/`: qlean copies it into that
+cache and refuses a source that already lives there.
+
+Verified result of the run described in this document:
+
+```
+[smoke] booted and deployed in 90s
+os=Microsoft Windows 11 Enterprise Evaluation 10.0.26300
+cargo=cargo 1.101.0 / rustc 1.101.0 / cargo-nextest 0.9.143 / git 2.56.1.windows.2
+msvc=Visual C++ build tools 17.14.38010.16
+manifest.json: "status": "ok"
+```
+
+If the smoke run fails, the README's "Troubleshooting" table maps the usual errors
+(host firewall, static IP, APIPA) to their fixes.
 
 ## Repairing an existing image
 
-If an image already boots but misbehaves, you do not need to rebuild it:
+You do not need a full rebuild for a small fix:
 
-1. Boot it with a throwaway overlay and your own seed ISO (`qlean/authorized_keys`,
-   `qlean/ssh_host_ed25519_key`, `qlean/deploy.json`; label `QLEANSEED`), so the
-   first-boot task lets you in.
+1. Boot the image with a throwaway overlay and your own seed ISO
+   (`qlean/authorized_keys`, `qlean/ssh_host_ed25519_key`, `qlean/deploy.json`, label
+   `QLEANSEED`), so the first-boot task lets you in.
 2. Fix the guest (`C:\ProgramData\qlean\firstboot.ps1`, NIC settings, toolchain).
-3. Delete `C:\ProgramData\qlean\deployed` and `C:\ProgramData\ssh\administrators_authorized_keys`
-   again, then shut the guest down from inside Windows.
-4. `qemu-img commit overlay.img` writes the changes into the base image; recompute the
-   digest with `sha256sum`.
+3. Delete `C:\ProgramData\qlean\deployed` and
+   `C:\ProgramData\ssh\administrators_authorized_keys`, then shut the guest down from
+   inside Windows.
+4. `qemu-img commit overlay.img`, then recompute the digest.
 
-Always keep a copy of the base image before committing (`cp --reflink=auto` is instant on
-btrfs/XFS) and make the overlay's backing file the exact path you intend to modify.
+Keep a copy of the base image first (`cp --reflink=auto` is instant on btrfs/XFS) and
+make the overlay's backing file the exact path you intend to modify — an overlay that
+points at qlean's cache copy would patch the cache, not your image.
